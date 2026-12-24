@@ -1,6 +1,5 @@
-
-```react
 import React, { useState, useRef, useEffect } from 'react';
+import { supabase } from '../src/supabaseClient';
 
 // Shape of each chat message in the story
 interface Message {
@@ -24,6 +23,41 @@ export default function StoryChat() {
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Load saved messages from Supabase when the app opens
+  useEffect(() => {
+    const loadMessages = async () => {
+      try {
+        const { data, error } = await supabase
+          .from('messages')
+          .select('*')
+          .order('created_at', { ascending: true });
+
+        if (error) {
+          console.error('Error loading messages:', error.message);
+          return;
+        }
+
+        if (data && data.length > 0) {
+          setMessages(
+            data.map((row: any) => ({
+              id: String(row.id),
+              sender: row.sender,
+              text: row.text,
+              timestamp: new Date(row.created_at).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+            }))
+          );
+        }
+      } catch (err) {
+        console.error('Unexpected error loading messages:', err);
+      }
+    };
+
+    loadMessages();
+  }, []);
 
   // Automatically scroll to the newest message
   useEffect(() => {
@@ -50,16 +84,33 @@ export default function StoryChat() {
     setInputText('');
     setIsSending(true);
 
-    // 2. Temporary story reply (ready to connect to AI / Supabase next)
+    // Save the user's message to Supabase
+    supabase
+      .from('messages')
+      .insert([{ sender: 'user', text: trimmed }])
+      .then(({ error }) => {
+        if (error) console.error('Error saving user message:', error.message);
+      });
+
+    // 2. Temporary story reply (ready to connect to AI next)
     setTimeout(() => {
       try {
+        const replyText = `You wrote: "${trimmed}" — Saved to Supabase!`;
         const storyReply: Message = {
           id: `story-${Date.now()}`,
           sender: 'story',
-          text: `You wrote: "${trimmed}" — Your story engine is live and ready to be connected to Supabase!`,
+          text: replyText,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         };
         setMessages((prev) => [...prev, storyReply]);
+
+        // Save the story reply to Supabase
+        supabase
+          .from('messages')
+          .insert([{ sender: 'story', text: replyText }])
+          .then(({ error }) => {
+            if (error) console.error('Error saving story reply:', error.message);
+          });
       } catch (err) {
         console.error('Error generating story reply:', err);
       } finally {
@@ -132,4 +183,3 @@ export default function StoryChat() {
     </div>
   );
 }
-```

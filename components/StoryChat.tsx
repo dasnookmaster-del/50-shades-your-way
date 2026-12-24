@@ -9,6 +9,12 @@ interface Message {
   timestamp: string;
 }
 
+const formatTime = (isoOrDate?: string) => {
+  const d = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+};
+
 export default function StoryChat() {
   // Starter welcome message
   const [messages, setMessages] = useState<Message[]>([
@@ -16,168 +22,206 @@ export default function StoryChat() {
       id: 'welcome-1',
       sender: 'story',
       text: 'Welcome to 50 Shades Your Way. Set the scene or type your first move below to begin the story...',
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      timestamp: formatTime(),
     },
   ]);
 
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [storyId, setStoryId] = useState<string | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  // Load saved messages from Supabase when the app opens
-  useEffect(() => {
-    const loadMessages = async () => {
-      try {
-        const { data, error } = await supabase
-          .from('messages')
-          .select('*')
-          .order('created_at', { ascending: true });
-
-        if (error) {
-          console.error('Error loading messages:', error.message);
-          return;
-        }
-
-        if (data && data.length > 0) {
-          setMessages(
-            data.map((row: any) => ({
-              id: String(row.id),
-              sender: row.sender,
-              text: row.text,
-              timestamp: new Date(row.created_at).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              }),
-            }))
-          );
-        }
-      } catch (err) {
-        console.error('Unexpected error loading messages:', err);
-      }
-    };
-
-    loadMessages();
-  }, []);
-
-  // Automatically scroll to the newest message
+  // Auto-scroll to newest message
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  // Handles sending a new message
-  const handleSendMessage = (e: React.FormEvent) => {
+  // Load (or create) a story and load its messages from Supabase
+  useEffect(() => {
+    let isMounted = true;
+
+    const loadStoryAndMessages = async () => {
+      try {
+        setStatusError(null);
+
+        // 1. Reuse an existing story or create a starter row
+        let activeStoryId: string | null = null;
+
+        const { data: existingStories, error: storyFetchErr } = await supabase
+          .from('stories')
+          .select('id')
+          .limit(1);
+
+        if (storyFetchErr) {
+          console.error('Error loading stories:', storyFetchErr.message);
+          if (isMounted) setStatusError(`Story load error: ${storyFetchErr.message}`);
+          return;
+        }
+
+        if (existingStories && existingStories.length > 0) {
+          activeStoryId = existingStories[0].id;
+        } else {
+          const { data: createdStory, error: storyCreateErr } = await supabase
+            .from('stories')
+            .insert([{ title: 'Default Story' }])
+            .select('id')
+            .single();
+
+          if (storyCreateErr) {
+            console.error('Error creating story:', storyCreateErr.message);
+            if (isMounted) setStatusError(`Story create error: ${storyCreateErr.message}`);
+            return;
+          }
+          activeStoryId = createdStory.id;
+        }
+
+        if (!isMounted || !activeStoryId) return;
+        setStoryId(activeStoryId);
+
+        // 2. Load messages for this story
+        const { data, error } = await supabase
+          .from('messages')
+          .select('id, story_id, role, content, created_at')
+          .eq('story_id', activeStoryId)
+          .order('created_at', { ascending: true });
+
+        if (error) {
+          console.error('Error loading messages:', error.message);
+          if (isMounted) setStatusError(`Messages load error: ${error.message}`);
+          return;
+        }
+
+        if (isMounted && data && data.length > 0) {
+          setMessages(
+            data.map((row) => ({
+              id: row.id,
+              sender: row.role === 'user' ? 'user' : 'story',
+              text: row.content ?? '',
+              timestamp: formatTime(row.created_at),
+            }))
+          );
+        }
+      } catch (err) {
+        console.error('Unexpected error loading story/messages:', err);
+        if (isMounted) setStatusError('Unexpected error loading chat history.');
+      }
+    };
+
+    loadStoryAndMessages();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = inputText.trim();
     if (!trimmed || isSending) return;
 
-    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (!storyId) {
+      setStatusError('No story ready yet. Try refreshing the page.');
+      return;
+    }
 
-    // 1. Add the user's message to the chat
-    const userMessage: Message = {
-      id: `user-${Date.now()}`,
-      sender: 'user',
-      text: trimmed,
-      timestamp: now,
-    };
-
-    setMessages((prev) => [...prev, userMessage]);
-    setInputText('');
     setIsSending(true);
+    setStatusError(null);
+    setInputText('');
 
-    // Save the user's message to Supabase
-    supabase
+    // 1. Save user message to Supabase
+    const { data: savedUser, error: userErr } = await supabase
       .from('messages')
-      .insert([{ sender: 'user', text: trimmed }])
-      .then(({ error }) => {
-        if (error) console.error('Error saving user message:', error.message);
-      });
+      .insert([{ story_id: storyId, role: 'user', content: trimmed }])
+      .select('id, role, content, created_at')
+      .single();
 
-    // 2. Temporary story reply (ready to connect to AI next)
-    setTimeout(() => {
-      try {
-        const replyText = `You wrote: "${trimmed}" — Saved to Supabase!`;
-        const storyReply: Message = {
-          id: `story-${Date.now()}`,
-          sender: 'story',
-          text: replyText,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        };
-        setMessages((prev) => [...prev, storyReply]);
+    if (userErr || !savedUser) {
+      console.error('Error saving user message:', userErr?.message);
+      setStatusError(`Could not save message: ${userErr?.message ?? 'Unknown error'}`);
+      setInputText(trimmed);
+      setIsSending(false);
+      return;
+    }
 
-        // Save the story reply to Supabase
-        supabase
-          .from('messages')
-          .insert([{ sender: 'story', text: replyText }])
-          .then(({ error }) => {
-            if (error) console.error('Error saving story reply:', error.message);
-          });
-      } catch (err) {
-        console.error('Error generating story reply:', err);
-      } finally {
-        setIsSending(false);
-      }
-    }, 600);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: savedUser.id,
+        sender: 'user',
+        text: savedUser.content,
+        timestamp: formatTime(savedUser.created_at),
+      },
+    ]);
+
+    // 2. Save story reply to Supabase
+    const replyText = `You wrote: "${trimmed}" — Saved to Supabase!`;
+    const { data: savedStory, error: storyErr } = await supabase
+      .from('messages')
+      .insert([{ story_id: storyId, role: 'story', content: replyText }])
+      .select('id, role, content, created_at')
+      .single();
+
+    if (storyErr || !savedStory) {
+      console.error('Error saving story reply:', storyErr?.message);
+      setStatusError(`Could not save reply: ${storyErr?.message ?? 'Unknown error'}`);
+      setIsSending(false);
+      return;
+    }
+
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: savedStory.id,
+        sender: 'story',
+        text: savedStory.content,
+        timestamp: formatTime(savedStory.created_at),
+      },
+    ]);
+
+    setIsSending(false);
   };
 
   return (
-    <div className="flex flex-col h-screen bg-neutral-950 text-neutral-100">
-      {/* Header */}
-      <header className="px-6 py-4 border-b border-neutral-800 bg-neutral-900/80 backdrop-blur flex items-center justify-between">
-        <div>
-          <h1 className="text-lg font-semibold tracking-wide text-white">
-            50 Shades Your Way
-          </h1>
-          <p className="text-xs text-neutral-400">Interactive Story Chat</p>
+    <div className="flex flex-col h-full max-w-3xl mx-auto p-4 gap-4">
+      {statusError && (
+        <div className="rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-200">
+          {statusError}
         </div>
-        <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-          Live
-        </span>
-      </header>
+      )}
 
-      {/* Messages Area */}
-      <main className="flex-1 overflow-y-auto px-4 py-6 space-y-4">
+      <div className="flex-1 overflow-y-auto space-y-3 pr-1">
         {messages.map((msg) => (
           <div
             key={msg.id}
-            className={`flex flex-col ${
-              msg.sender === 'user' ? 'items-end' : 'items-start'
+            className={`flex flex-col max-w-[80%] rounded-lg px-4 py-2.5 ${
+              msg.sender === 'user'
+                ? 'self-end bg-purple-600 text-white'
+                : 'self-start bg-zinc-800 text-zinc-100'
             }`}
           >
-            <div
-              className={`max-w-[80%] sm:max-w-[65%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-md ${
-                msg.sender === 'user'
-                  ? 'bg-rose-600 text-white rounded-br-sm'
-                  : 'bg-neutral-800 text-neutral-100 border border-neutral-700 rounded-bl-sm'
-              }`}
-            >
-              {msg.text}
-            </div>
-            <span className="text-[10px] text-neutral-500 mt-1 px-1">
-              {msg.timestamp}
-            </span>
+            <div className="text-sm whitespace-pre-wrap">{msg.text}</div>
+            <div className="text-[11px] opacity-70 mt-1 self-end">{msg.timestamp}</div>
           </div>
         ))}
         <div ref={bottomRef} />
-      </main>
+      </div>
 
-      {/* Message Input Bar */}
-      <form
-        onSubmit={handleSendMessage}
-        className="p-4 border-t border-neutral-800 bg-neutral-900 flex items-center gap-3"
-      >
+      <form onSubmit={handleSendMessage} className="flex gap-2">
         <input
           type="text"
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
-          placeholder="Type your next line in the story..."
-          className="flex-1 rounded-xl bg-neutral-800 border border-neutral-700 px-4 py-3 text-sm text-white placeholder-neutral-400 focus:outline-none focus:ring-2 focus:ring-rose-500"
+          placeholder={storyId ? 'Type your next move...' : 'Connecting to story...'}
+          disabled={isSending || !storyId}
+          className="flex-1 rounded-lg bg-zinc-900 border border-zinc-700 px-3 py-2 text-white focus:outline-none focus:border-purple-500"
         />
         <button
           type="submit"
-          disabled={isSending || !inputText.trim()}
-          className="px-5 py-3 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-sm font-medium text-white transition"
+          disabled={isSending || !storyId || !inputText.trim()}
+          className="rounded-lg bg-purple-600 px-4 py-2 font-medium text-white disabled:opacity-50"
         >
-          Send
+          {isSending ? 'Saving...' : 'Send'}
         </button>
       </form>
     </div>

@@ -41,10 +41,11 @@ export default async function handler(req: any, res: any) {
       model: 'gemini-3.5-flash-lite',
       contents,
       config: {
-        systemInstruction:
-          'You are the narrator for "50 Shades Your Way", an interactive choose-your-own-direction story. Keep replies vivid, engaging, and concise (2-4 short paragraphs), ending with a subtle hook or choice without being cheesy.',
-        maxOutputTokens: 500,
-      },
+  systemInstruction:
+    'You are the narrator for "50 Shades Your Way", an interactive choose-your-own-direction story. Keep replies vivid, engaging, and concise (2-4 short paragraphs). Never end with "To be continued..." or wrap up the scene. Always end every reply with a direct question presenting 2 clear choices for the user\'s next move.',
+  maxOutputTokens: 500,
+},
+
     });
 
     const reply = response.text?.trim();

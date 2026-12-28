@@ -166,12 +166,16 @@ updated_at: new Date().toISOString(),
 })
 .eq('user_id', user.id);
 }
-await supabaseAdmin.from('credit_ledger').insert({
-user_id: user.id,
-delta: 1,
-reason: 'story_turn_refund',
-idempotency_key: ${turnKey}_refund,
-});
+
+      await supabaseAdmin.from('credit_ledger').insert({
+        user_id: user.id,
+        delta: 1,
+        reason: 'story_turn_refund',
+        idempotency_key: `${turnKey}_refund`,
+      });
+    }
+
+    console.error('Gemini story error:', err);
 }
 ​console.error('Gemini story error:', err);
 return res.status(500).json({ error: 'Failed to generate story turn' });

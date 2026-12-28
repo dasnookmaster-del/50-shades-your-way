@@ -175,8 +175,7 @@ updated_at: new Date().toISOString(),
       });
     }
 
-    console.error('Gemini story error:', err);
-}
+    
 ​console.error('Gemini story error:', err);
 return res.status(500).json({ error: 'Failed to generate story turn' });
 }

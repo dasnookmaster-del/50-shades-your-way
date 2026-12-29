@@ -10,8 +10,11 @@ export function UpgradeButton() {
     setLoading(true);
     try {
       await startCheckout();
-    } catch (err: any) {
-      setError(err?.message || 'Could not start checkout.');
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Could not start checkout.';
+      setError(message);
+    } finally {
       setLoading(false);
     }
   };
@@ -19,6 +22,7 @@ export function UpgradeButton() {
   return (
     <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
       <button
+        type="button"
         onClick={handleUpgrade}
         disabled={loading}
         style={{
@@ -35,7 +39,9 @@ export function UpgradeButton() {
         {loading ? 'Redirecting to Stripe...' : 'Upgrade'}
       </button>
       {error && (
-        <span style={{ color: '#f87171', fontSize: '12px' }}>{error}</span>
+        <span role="alert" style={{ color: '#f87171', fontSize: '12px' }}>
+          {error}
+        </span>
       )}
     </div>
   );

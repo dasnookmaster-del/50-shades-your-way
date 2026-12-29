@@ -1,5 +1,6 @@
 import StoryChat from '../components/StoryChat';
-import { UpgradeButton } from './components/UpgradeButton';
+import { UpgradeButton } from './components/UpgradeButton.tsx';
+
 
 export function App() {
   return (

@@ -1,4 +1,3 @@
-import React from 'react';
 import StoryChat from '../components/StoryChat';
 import { UpgradeButton } from './components/UpgradeButton';
 

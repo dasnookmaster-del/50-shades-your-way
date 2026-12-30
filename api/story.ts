@@ -23,6 +23,12 @@ interface HistoryTurn {
   content: string;
 }
 
+interface IncomingMessage {
+  role?: string;
+  content?: string;
+  text?: string;
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -63,6 +69,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     input,
     userPrompt,
     query,
+    messages,
     history = [],
   }: {
     storyId?: string;
@@ -73,11 +80,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     input?: string;
     userPrompt?: string;
     query?: string;
+    messages?: IncomingMessage[];
     history?: HistoryTurn[];
   } = body;
 
+  const incomingList = Array.isArray(messages) ? messages : [];
+  const lastIncoming = incomingList.length > 0 ? incomingList[incomingList.length - 1] : null;
+  const lastIncomingText = lastIncoming?.content ?? lastIncoming?.text ?? '';
+
   const rawPrompt =
-    prompt ?? message ?? text ?? content ?? input ?? userPrompt ?? query ?? '';
+    prompt ??
+    message ??
+    text ??
+    content ??
+    input ??
+    userPrompt ??
+    query ??
+    lastIncomingText ??
+    '';
+
   const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
 
   if (!trimmedPrompt) {
@@ -173,8 +194,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  // 4. Cap history & call Gemini
-  const safeHistory = Array.isArray(history) ? history.slice(-12) : [];
+  // 4. Build history from either `history` or `messages` (excluding the final user turn)
+  const sourceTurns: HistoryTurn[] =
+    Array.isArray(history) && history.length > 0
+      ? history
+      : incomingList.slice(0, -1).map((m) => ({
+          role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user',
+          content: String(m?.content ?? m?.text ?? ''),
+        }));
+
+  const safeHistory = sourceTurns.slice(-12);
   const contents = [
     ...safeHistory.map((turn) => ({
       role: turn.role === 'model' ? 'model' : 'user',

@@ -28,20 +28,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // 1. Verify Supabase JWT from Authorization header
+  // TEMPORARY TEST MODE: allow requests without a login token while building.
+  // Restore strict auth + paywall checks before charging real users.
   const authHeader = req.headers.authorization;
   const token = authHeader?.startsWith('Bearer ')
     ? authHeader.slice('Bearer '.length).trim()
     : null;
 
-  if (!token) {
-    return res.status(401).json({ error: 'Missing or invalid Authorization token' });
-  }
-
-  const { data: authData, error: authError } = await supabaseAdmin.auth.getUser(token);
-  const user = authData?.user;
-  if (authError || !user) {
-    return res.status(401).json({ error: 'Unauthorized' });
+  let user: { id: string } | null = null;
+  if (token) {
+    const { data: authData, error: authError } = await supabaseAdmin.auth.getUser(token);
+    if (!authError && authData?.user) {
+      user = authData.user;
+    }
   }
 
   const {
@@ -62,7 +61,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ error: 'Prompt is too long (max 2000 characters)' });
   }
 
-  // 2. Verify story ownership if storyId is supplied
+  // 2. Load story metadata if storyId is supplied (skip ownership block in guest test mode)
   let storyContext = '';
   if (storyId) {
     const { data: story, error: storyError } = await supabaseAdmin
@@ -74,71 +73,74 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (storyError) {
       return res.status(500).json({ error: storyError.message });
     }
-    if (!story || story.user_id !== user.id) {
-      return res.status(403).json({ error: 'Forbidden: story does not belong to user' });
+    if (story) {
+      if (user && story.user_id && story.user_id !== user.id) {
+        return res.status(403).json({ error: 'Forbidden: story does not belong to user' });
+      }
+      storyContext = `Story: "${story.title}" | Tone: ${story.tone} | POV: ${story.pov} | Intensity: ${story.intensity}`;
     }
-
-    storyContext = `Story: "${story.title}" | Tone: ${story.tone} | POV: ${story.pov} | Intensity: ${story.intensity}`;
   }
 
-  // 3. Check entitlements: active/trialing subscription first, then credit_balances
-  const { data: activeSub } = await supabaseAdmin
-    .from('subscriptions')
-    .select('id, status, current_period_end')
-    .eq('user_id', user.id)
-    .in('status', ['active', 'trialing'])
-    .order('current_period_end', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  const hasActiveSubscription =
-    Boolean(activeSub) &&
-    (!activeSub!.current_period_end ||
-      new Date(activeSub!.current_period_end).getTime() > Date.now());
-
+  // 3. Check entitlements only when a real user is signed in
+  let hasActiveSubscription = false;
   let usedCredit = false;
   const turnKey = `turn_${crypto.randomUUID()}`;
 
-  if (!hasActiveSubscription) {
-    const { data: balanceRow } = await supabaseAdmin
-      .from('credit_balances')
-      .select('balance')
+  if (user) {
+    const { data: activeSub } = await supabaseAdmin
+      .from('subscriptions')
+      .select('id, status, current_period_end')
       .eq('user_id', user.id)
+      .in('status', ['active', 'trialing'])
+      .order('current_period_end', { ascending: false })
+      .limit(1)
       .maybeSingle();
 
-    const currentBalance = balanceRow?.balance ?? 0;
-    if (currentBalance <= 0) {
-      return res.status(402).json({
-        error: 'Payment required',
-        code: 'PAYWALL_REQUIRED',
-        message: 'An active subscription or available credits are required to continue.',
+    hasActiveSubscription =
+      Boolean(activeSub) &&
+      (!activeSub!.current_period_end ||
+        new Date(activeSub!.current_period_end).getTime() > Date.now());
+
+    if (!hasActiveSubscription) {
+      const { data: balanceRow } = await supabaseAdmin
+        .from('credit_balances')
+        .select('balance')
+        .eq('user_id', user.id)
+        .maybeSingle();
+
+      const currentBalance = balanceRow?.balance ?? 0;
+      if (currentBalance <= 0) {
+        return res.status(402).json({
+          error: 'Payment required',
+          code: 'PAYWALL_REQUIRED',
+          message: 'An active subscription or available credits are required to continue.',
+        });
+      }
+
+      const nextBalance = currentBalance - 1;
+      const { data: updatedBalance, error: deductError } = await supabaseAdmin
+        .from('credit_balances')
+        .update({
+          balance: nextBalance,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('user_id', user.id)
+        .eq('balance', currentBalance)
+        .select('balance')
+        .maybeSingle();
+
+      if (deductError || !updatedBalance) {
+        return res.status(409).json({ error: 'Credit balance changed; please retry' });
+      }
+
+      usedCredit = true;
+      await supabaseAdmin.from('credit_ledger').insert({
+        user_id: user.id,
+        delta: -1,
+        reason: 'story_turn',
+        idempotency_key: turnKey,
       });
     }
-
-    // Deduct 1 credit atomically-ish via optimistic check on current balance
-    const nextBalance = currentBalance - 1;
-    const { data: updatedBalance, error: deductError } = await supabaseAdmin
-      .from('credit_balances')
-      .update({
-        balance: nextBalance,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('user_id', user.id)
-      .eq('balance', currentBalance)
-      .select('balance')
-      .maybeSingle();
-
-    if (deductError || !updatedBalance) {
-      return res.status(409).json({ error: 'Credit balance changed; please retry' });
-    }
-
-    usedCredit = true;
-    await supabaseAdmin.from('credit_ledger').insert({
-      user_id: user.id,
-      delta: -1,
-      reason: 'story_turn',
-      idempotency_key: turnKey,
-    });
   }
 
   // 4. Cap history & call Gemini
@@ -171,12 +173,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     return res.status(200).json({
       reply: text,
-      access: hasActiveSubscription ? 'subscription' : 'credits',
+      access: !user ? 'guest_test' : hasActiveSubscription ? 'subscription' : 'credits',
       usedCredit,
     });
   } catch (err: any) {
-    // Refund the deducted credit if Gemini failed before returning a turn
-    if (usedCredit) {
+    if (usedCredit && user) {
       const { data: latest } = await supabaseAdmin
         .from('credit_balances')
         .select('balance')

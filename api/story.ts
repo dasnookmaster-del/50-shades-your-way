@@ -64,7 +64,7 @@ const rawPrompt = prompt ?? message ?? text ?? content ?? '';
 const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
  
 
-  const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
+  
   if (!trimmedPrompt) {
     return res.status(400).json({ error: 'Prompt is required' });
   }

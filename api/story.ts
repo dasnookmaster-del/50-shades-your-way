@@ -43,30 +43,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
- const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body ?? {});
-const {
-  storyId,
-  prompt,
-  message,
-  text,
-  content,
-  history = [],
-}: {
-  storyId?: string;
-  prompt?: string;
-  message?: string;
-  text?: string;
-  content?: string;
-  history?: HistoryTurn[];
-} = body;
+  const body =
+    typeof req.body === 'string'
+      ? (() => {
+          try {
+            return JSON.parse(req.body);
+          } catch {
+            return {};
+          }
+        })()
+      : (req.body ?? {});
 
-const rawPrompt = prompt ?? message ?? text ?? content ?? '';
-const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
- 
+  const {
+    storyId,
+    prompt,
+    message,
+    text,
+    content,
+    input,
+    userPrompt,
+    query,
+    history = [],
+  }: {
+    storyId?: string;
+    prompt?: string;
+    message?: string;
+    text?: string;
+    content?: string;
+    input?: string;
+    userPrompt?: string;
+    query?: string;
+    history?: HistoryTurn[];
+  } = body;
 
-  
+  const rawPrompt =
+    prompt ?? message ?? text ?? content ?? input ?? userPrompt ?? query ?? '';
+  const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
+
   if (!trimmedPrompt) {
-    return res.status(400).json({ error: 'Prompt is required' });
+    console.warn('Empty prompt received. Body keys:', Object.keys(body ?? {}));
+    return res.status(400).json({
+      error: 'Prompt is required',
+      receivedKeys: Object.keys(body ?? {}),
+    });
   }
   if (trimmedPrompt.length > 2000) {
     return res.status(400).json({ error: 'Prompt is too long (max 2000 characters)' });
@@ -215,9 +234,8 @@ const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
 
     console.error('Gemini story error:', err);
     return res.status(500).json({
-  error: 'Failed to generate story turn',
-  detail: err?.message || String(err),
-});
-
+      error: 'Failed to generate story turn',
+      detail: err?.message || String(err),
+    });
   }
 }

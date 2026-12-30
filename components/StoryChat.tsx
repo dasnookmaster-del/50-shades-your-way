@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, type FormEvent } from 'react';
 import { supabase } from '../src/supabaseClient';
 
 // Shape of each chat message in the story
@@ -115,7 +115,7 @@ export default function StoryChat() {
     };
   }, []);
 
-  const handleSendMessage = async (e: React.FormEvent) => {
+  const handleSendMessage = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = inputText.trim();
     if (!trimmed || isSending) return;
@@ -155,37 +155,36 @@ export default function StoryChat() {
     ]);
 
     // 2. Generate AI story reply from /api/story
-const historyForApi = [
-  ...messages.map((m) => ({
-    role: m.sender === 'user' ? 'user' : 'story',
-    content: m.text,
-  })),
-  { role: 'user', content: trimmed },
-].slice(-16);
+    const historyForApi = [
+      ...messages.map((m) => ({
+        role: m.sender === 'user' ? 'user' : 'story',
+        content: m.text,
+      })),
+      { role: 'user', content: trimmed },
+    ].slice(-16);
 
-const storyRes = await fetch('/api/story', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ messages: historyForApi }),
-});
+    const storyRes = await fetch('/api/story', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: historyForApi }),
+    });
 
-if (!storyRes.ok) {
-  const errBody = await storyRes.json().catch(() => ({}));
-  console.error('Error generating story reply:', errBody);
-  setStatusError(errBody.error || 'Could not generate story reply.');
-  setIsSending(false);
-  return;
-}
+    if (!storyRes.ok) {
+      const errBody = await storyRes.json().catch(() => ({}));
+      console.error('Error generating story reply:', errBody);
+      setStatusError(errBody.error || 'Could not generate story reply.');
+      setIsSending(false);
+      return;
+    }
 
-const { reply } = await storyRes.json();
+    const { reply } = await storyRes.json();
 
-// Save story reply to Supabase
-const { data: savedStory, error: storyErr } = await supabase
-  .from('messages')
-  .insert([{ story_id: storyId, role: 'story', content: reply }])
-  .select('id, role, content, created_at')
-  .single();
-
+    // Save story reply to Supabase
+    const { data: savedStory, error: storyErr } = await supabase
+      .from('messages')
+      .insert([{ story_id: storyId, role: 'story', content: reply }])
+      .select('id, role, content, created_at')
+      .single();
 
     if (storyErr || !savedStory) {
       console.error('Error saving story reply:', storyErr?.message);

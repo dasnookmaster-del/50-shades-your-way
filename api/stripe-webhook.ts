@@ -24,6 +24,17 @@ async function readRawBody(req: VercelRequest): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+function getPeriodEndIso(sub: Stripe.Subscription): string | null {
+  const firstItem = sub.items?.data?.[0] as
+    | (Stripe.SubscriptionItem & { current_period_end?: number | null })
+    | undefined;
+  const subAny = sub as Stripe.Subscription & { current_period_end?: number | null };
+  const unixSeconds = firstItem?.current_period_end ?? subAny.current_period_end ?? null;
+  return typeof unixSeconds === 'number'
+    ? new Date(unixSeconds * 1000).toISOString()
+    : null;
+}
+
 async function upsertSubscription(
   sub: Stripe.Subscription,
   userIdOverride?: string
@@ -31,14 +42,16 @@ async function upsertSubscription(
   let userId = userIdOverride || sub.metadata?.user_id;
 
   // Fallback: look up user_id by stripe_customer_id if metadata wasn't attached
-  if (!userId && typeof sub.customer === 'string') {
+  const customerId =
+    typeof sub.customer === 'string' ? sub.customer : sub.customer?.id;
+
+  if (!userId && customerId) {
     const { data: existing } = await supabase
       .from('subscriptions')
       .select('user_id')
-      .eq('stripe_customer_id', sub.customer)
+      .eq('stripe_customer_id', customerId)
       .limit(1)
       .maybeSingle();
-
     userId = existing?.user_id;
   }
 
@@ -46,20 +59,16 @@ async function upsertSubscription(
     throw new Error(`No user_id found for subscription ${sub.id}`);
   }
 
-  const priceId = sub.items.data[0]?.price?.id ?? null;
-  const periodEndUnix = sub.items.data[0]?.current_period_end ?? null;
+  const priceId = sub.items?.data?.[0]?.price?.id ?? null;
 
   const { error } = await supabase.from('subscriptions').upsert(
     {
       id: sub.id,
       user_id: userId,
-      stripe_customer_id:
-        typeof sub.customer === 'string' ? sub.customer : sub.customer.id,
+      stripe_customer_id: customerId ?? null,
       status: sub.status,
       price_id: priceId,
-      current_period_end: periodEndUnix
-        ? new Date(periodEndUnix * 1000).toISOString()
-        : null,
+      current_period_end: getPeriodEndIso(sub),
       cancel_at_period_end: sub.cancel_at_period_end,
       updated_at: new Date().toISOString(),
     },
@@ -111,7 +120,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
         const userId = session.client_reference_id || session.metadata?.user_id;
-
         if (session.mode === 'subscription' && session.subscription) {
           const subscriptionId =
             typeof session.subscription === 'string'
@@ -122,7 +130,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
         break;
       }
-
       case 'customer.subscription.created':
       case 'customer.subscription.updated':
       case 'customer.subscription.deleted': {
@@ -130,13 +137,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         await upsertSubscription(sub);
         break;
       }
-
       case 'invoice.payment_failed': {
-        const invoice = event.data.object as Stripe.Invoice;
+        const invoice = event.data.object as Stripe.Invoice & {
+          subscription?: string | { id: string } | null;
+        };
+        const parentSub = invoice.parent?.subscription_details?.subscription;
         const subId =
-          typeof invoice.parent?.subscription_details?.subscription === 'string'
-            ? invoice.parent.subscription_details.subscription
-            : invoice.parent?.subscription_details?.subscription?.id;
+          typeof parentSub === 'string'
+            ? parentSub
+            : parentSub?.id ??
+              (typeof invoice.subscription === 'string'
+                ? invoice.subscription
+                : invoice.subscription?.id);
 
         if (subId) {
           const sub = await stripe.subscriptions.retrieve(subId);
@@ -144,7 +156,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
         break;
       }
-
       default:
         break;
     }

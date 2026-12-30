@@ -43,15 +43,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  const {
-    storyId,
-    prompt,
-    history = [],
-  }: {
-    storyId?: string;
-    prompt?: string;
-    history?: HistoryTurn[];
-  } = req.body ?? {};
+ const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body ?? {});
+const {
+  storyId,
+  prompt,
+  message,
+  text,
+  content,
+  history = [],
+}: {
+  storyId?: string;
+  prompt?: string;
+  message?: string;
+  text?: string;
+  content?: string;
+  history?: HistoryTurn[];
+} = body;
+
+const rawPrompt = prompt ?? message ?? text ?? content ?? '';
+const trimmedPrompt = typeof rawPrompt === 'string' ? rawPrompt.trim() : '';
+ 
 
   const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
   if (!trimmedPrompt) {

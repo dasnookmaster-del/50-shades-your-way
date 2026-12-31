@@ -27,29 +27,16 @@ function getSupabaseAdmin() {
 }
 
 async function readRawBody(req: VercelRequest): Promise<Buffer> {
-  return new Promise<Buffer>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-
-    req.on('data', (chunk: unknown) => {
-      if (typeof chunk === 'string') {
-        chunks.push(Buffer.from(chunk, 'utf8'));
-      } else if (Buffer.isBuffer(chunk)) {
-        chunks.push(chunk);
-      } else if (chunk instanceof Uint8Array) {
-        chunks.push(Buffer.from(chunk));
-      } else {
-        chunks.push(Buffer.from(chunk as ArrayLike<number>));
-      }
-    });
-
-    req.on('end', () => {
-      resolve(Buffer.concat(chunks as unknown as Uint8Array[]));
-    });
-
-    req.on('error', (err) => {
-      reject(err);
-    });
-  });
+  const parts: Buffer[] = [];
+  for await (const chunk of req as AsyncIterable<unknown>) {
+    if (typeof chunk === 'string') {
+      parts.push(Buffer.from(chunk, 'utf8'));
+    } else {
+      parts.push(Buffer.from(chunk as ArrayLike<number>));
+    }
+  }
+  // @ts-expect-error TS 5.9 Buffer/Uint8Array generic mismatch in @types/node
+  return Buffer.concat(parts);
 }
 
 function getPeriodEndIso(sub: Stripe.Subscription): string | null {
@@ -144,7 +131,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   let event: Stripe.Event;
   try {
     const rawBody = await readRawBody(req);
-    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
+    event = stripe.webhooks.constructEvent(
+      // @ts-expect-error TS 5.9 Buffer vs Uint8Array<ArrayBufferLike>
+      rawBody,
+      sig,
+      webhookSecret
+    );
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Invalid signature';
     return res.status(400).json({ error: `Webhook Error: ${message}` });

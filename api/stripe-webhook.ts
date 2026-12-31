@@ -27,17 +27,29 @@ function getSupabaseAdmin() {
 }
 
 async function readRawBody(req: VercelRequest): Promise<Buffer> {
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of req) {
-    if (typeof chunk === 'string') {
-      chunks.push(Buffer.from(chunk, 'utf8'));
-    } else if (chunk instanceof Uint8Array) {
-      chunks.push(chunk);
-    } else {
-      chunks.push(Buffer.from(chunk));
-    }
-  }
-  return Buffer.concat(chunks);
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+
+    req.on('data', (chunk: unknown) => {
+      if (typeof chunk === 'string') {
+        chunks.push(Buffer.from(chunk, 'utf8'));
+      } else if (Buffer.isBuffer(chunk)) {
+        chunks.push(chunk);
+      } else if (chunk instanceof Uint8Array) {
+        chunks.push(Buffer.from(chunk));
+      } else {
+        chunks.push(Buffer.from(chunk as ArrayLike<number>));
+      }
+    });
+
+    req.on('end', () => {
+      resolve(Buffer.concat(chunks as unknown as Uint8Array[]));
+    });
+
+    req.on('error', (err) => {
+      reject(err);
+    });
+  });
 }
 
 function getPeriodEndIso(sub: Stripe.Subscription): string | null {

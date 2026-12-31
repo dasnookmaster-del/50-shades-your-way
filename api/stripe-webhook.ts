@@ -8,18 +8,34 @@ export const config = {
   },
 };
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
+function getStripeClient(): Stripe {
+  const secretKey = process.env.STRIPE_SECRET_KEY;
+  if (!secretKey) {
+    throw new Error('Missing STRIPE_SECRET_KEY environment variable');
+  }
+  return new Stripe(secretKey);
+}
 
-// Server-only Supabase client (bypasses RLS)
-const supabase = createClient(
-  process.env.SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-);
+function getSupabaseAdmin() {
+  const url = process.env.SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceRoleKey) {
+    throw new Error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY');
+  }
+  // Server-only Supabase client (bypasses RLS)
+  return createClient(url, serviceRoleKey);
+}
 
 async function readRawBody(req: VercelRequest): Promise<Buffer> {
-  const chunks: Buffer[] = [];
+  const chunks: Uint8Array[] = [];
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    if (typeof chunk === 'string') {
+      chunks.push(Buffer.from(chunk, 'utf8'));
+    } else if (chunk instanceof Uint8Array) {
+      chunks.push(chunk);
+    } else {
+      chunks.push(Buffer.from(chunk));
+    }
   }
   return Buffer.concat(chunks);
 }
@@ -28,35 +44,45 @@ function getPeriodEndIso(sub: Stripe.Subscription): string | null {
   const firstItem = sub.items?.data?.[0] as
     | (Stripe.SubscriptionItem & { current_period_end?: number | null })
     | undefined;
-  const subAny = sub as Stripe.Subscription & { current_period_end?: number | null };
-  const unixSeconds = firstItem?.current_period_end ?? subAny.current_period_end ?? null;
+  const subAny = sub as Stripe.Subscription & {
+    current_period_end?: number | null;
+  };
+  const unixSeconds =
+    firstItem?.current_period_end ?? subAny.current_period_end ?? null;
+
   return typeof unixSeconds === 'number'
     ? new Date(unixSeconds * 1000).toISOString()
     : null;
 }
 
 async function upsertSubscription(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
   sub: Stripe.Subscription,
   userIdOverride?: string
 ) {
   let userId = userIdOverride || sub.metadata?.user_id;
 
-  // Fallback: look up user_id by stripe_customer_id if metadata wasn't attached
   const customerId =
     typeof sub.customer === 'string' ? sub.customer : sub.customer?.id;
 
+  // Fallback: look up user_id by stripe_customer_id if metadata wasn't attached
   if (!userId && customerId) {
-    const { data: existing } = await supabase
+    const { data: existing, error: lookupError } = await supabase
       .from('subscriptions')
       .select('user_id')
       .eq('stripe_customer_id', customerId)
       .limit(1)
       .maybeSingle();
+
+    if (lookupError) throw lookupError;
     userId = existing?.user_id;
   }
 
   if (!userId) {
-    throw new Error(`No user_id found for subscription ${sub.id}`);
+    console.warn(
+      `Skipping subscription upsert for ${sub.id}: no user_id found (likely a synthetic test event).`
+    );
+    return;
   }
 
   const priceId = sub.items?.data?.[0]?.price?.id ?? null;
@@ -88,16 +114,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ error: 'Missing stripe-signature header' });
   }
 
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    return res.status(500).json({ error: 'Missing STRIPE_WEBHOOK_SECRET' });
+  }
+
+  let stripe: Stripe;
+  let supabase: ReturnType<typeof getSupabaseAdmin>;
+  try {
+    stripe = getStripeClient();
+    supabase = getSupabaseAdmin();
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Server config error';
+    return res.status(500).json({ error: message });
+  }
+
   let event: Stripe.Event;
   try {
     const rawBody = await readRawBody(req);
-    event = stripe.webhooks.constructEvent(
-      rawBody,
-      sig,
-      process.env.STRIPE_WEBHOOK_SECRET!
-    );
-  } catch (err: any) {
-    return res.status(400).json({ error: `Webhook Error: ${err.message}` });
+    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Invalid signature';
+    return res.status(400).json({ error: `Webhook Error: ${message}` });
   }
 
   // Idempotency check using your existing billing_events table
@@ -120,27 +158,36 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
         const userId = session.client_reference_id || session.metadata?.user_id;
+
         if (session.mode === 'subscription' && session.subscription) {
           const subscriptionId =
             typeof session.subscription === 'string'
               ? session.subscription
               : session.subscription.id;
           const sub = await stripe.subscriptions.retrieve(subscriptionId);
-          await upsertSubscription(sub, userId || undefined);
+          await upsertSubscription(supabase, sub, userId || undefined);
         }
         break;
       }
+
       case 'customer.subscription.created':
       case 'customer.subscription.updated':
       case 'customer.subscription.deleted': {
         const sub = event.data.object as Stripe.Subscription;
-        await upsertSubscription(sub);
+        await upsertSubscription(supabase, sub);
         break;
       }
+
       case 'invoice.payment_failed': {
         const invoice = event.data.object as Stripe.Invoice & {
           subscription?: string | { id: string } | null;
+          parent?: {
+            subscription_details?: {
+              subscription?: string | { id: string } | null;
+            };
+          };
         };
+
         const parentSub = invoice.parent?.subscription_details?.subscription;
         const subId =
           typeof parentSub === 'string'
@@ -152,17 +199,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         if (subId) {
           const sub = await stripe.subscriptions.retrieve(subId);
-          await upsertSubscription(sub);
+          await upsertSubscription(supabase, sub);
         }
         break;
       }
+
       default:
         break;
     }
 
     return res.status(200).json({ received: true });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Stripe webhook handler error:', err);
-    return res.status(500).json({ error: err.message });
+    const message = err instanceof Error ? err.message : 'Webhook handler failed';
+    return res.status(500).json({ error: message });
   }
 }

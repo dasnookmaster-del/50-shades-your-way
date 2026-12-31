@@ -28,15 +28,16 @@ function getSupabaseAdmin() {
 
 async function readRawBody(req: VercelRequest): Promise<Buffer> {
   const parts: Buffer[] = [];
-  for await (const chunk of req as AsyncIterable<unknown>) {
+  for await (const chunk of req as AsyncIterable<string | Uint8Array>) {
     if (typeof chunk === 'string') {
       parts.push(Buffer.from(chunk, 'utf8'));
+    } else if (Buffer.isBuffer(chunk)) {
+      parts.push(chunk);
     } else {
-      parts.push(Buffer.from(chunk as ArrayLike<number>));
+      parts.push(Buffer.from(chunk));
     }
   }
-  // @ts-expect-error TS 5.9 Buffer/Uint8Array generic mismatch in @types/node
-  return Buffer.concat(parts);
+  return Buffer.concat(parts as unknown as Uint8Array[]);
 }
 
 function getPeriodEndIso(sub: Stripe.Subscription): string | null {
@@ -131,12 +132,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   let event: Stripe.Event;
   try {
     const rawBody = await readRawBody(req);
-    event = stripe.webhooks.constructEvent(
-      // @ts-expect-error TS 5.9 Buffer vs Uint8Array<ArrayBufferLike>
-      rawBody,
-      sig,
-      webhookSecret
-    );
+    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Invalid signature';
     return res.status(400).json({ error: `Webhook Error: ${message}` });

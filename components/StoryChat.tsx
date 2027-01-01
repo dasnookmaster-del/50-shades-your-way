@@ -129,7 +129,19 @@ export default function StoryChat() {
     setStatusError(null);
     setInputText('');
 
-    // 1. Save user message to Supabase
+    // 1. Get the signed-in user's session token
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+
+    if (!session?.access_token) {
+      setStatusError('Please sign in to continue your story.');
+      setInputText(trimmed);
+      setIsSending(false);
+      return;
+    }
+
+    // 2. Save user message to Supabase
     const { data: savedUser, error: userErr } = await supabase
       .from('messages')
       .insert([{ story_id: storyId, role: 'user', content: trimmed }])
@@ -154,10 +166,10 @@ export default function StoryChat() {
       },
     ]);
 
-    // 2. Generate AI story reply from /api/story
+    // 3. Generate AI story reply from /api/story
     const historyForApi = [
       ...messages.map((m) => ({
-        role: m.sender === 'user' ? 'user' : 'story',
+        role: m.sender === 'user' ? 'user' : 'model',
         content: m.text,
       })),
       { role: 'user', content: trimmed },
@@ -165,14 +177,20 @@ export default function StoryChat() {
 
     const storyRes = await fetch('/api/story', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messages: historyForApi }),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        storyId,
+        messages: historyForApi,
+      }),
     });
 
     if (!storyRes.ok) {
       const errBody = await storyRes.json().catch(() => ({}));
       console.error('Error generating story reply:', errBody);
-      setStatusError(errBody.error || 'Could not generate story reply.');
+      setStatusError(errBody.error || errBody.message || 'Could not generate story reply.');
       setIsSending(false);
       return;
     }

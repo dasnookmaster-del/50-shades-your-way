@@ -8,6 +8,31 @@ export const config = {
   },
 };
 
+function formatError(stage: string, err: unknown) {
+  const e = err as {
+    message?: string;
+    code?: string;
+    details?: string;
+    hint?: string;
+    name?: string;
+    cause?: unknown;
+  };
+  return {
+    stage,
+    error: e?.message ?? String(err),
+    name: e?.name ?? null,
+    code: e?.code ?? null,
+    details: e?.details ?? null,
+    hint: e?.hint ?? null,
+    cause:
+      e?.cause instanceof Error
+        ? e.cause.message
+        : e?.cause
+          ? String(e.cause)
+          : null,
+  };
+}
+
 function getStripeClient(): Stripe {
   const secretKey = process.env.STRIPE_SECRET_KEY;
   if (!secretKey) {
@@ -125,8 +150,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     stripe = getStripeClient();
     supabase = getSupabaseAdmin();
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Server config error';
-    return res.status(500).json({ error: message });
+    return res.status(500).json(formatError('client_init', err));
   }
 
   let event: Stripe.Event;
@@ -139,18 +163,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   // Idempotency check using your existing billing_events table
-  const { error: eventError } = await supabase.from('billing_events').insert({
-    provider_event_id: event.id,
-    event_type: event.type,
-    processed_at: new Date().toISOString(),
-  });
+  let eventError: {
+    code?: string;
+    message?: string;
+    details?: string;
+    hint?: string;
+  } | null = null;
+
+  try {
+    const insertRes = await supabase.from('billing_events').insert({
+      provider_event_id: event.id,
+      event_type: event.type,
+      processed_at: new Date().toISOString(),
+    });
+    eventError = insertRes.error;
+  } catch (err: unknown) {
+    return res.status(500).json(formatError('billing_events_fetch', err));
+  }
 
   if (eventError) {
-    // 23505 = unique_violation (Stripe retried an event we already processed)
     if (eventError.code === '23505') {
       return res.status(200).json({ received: true, duplicate: true });
     }
-    return res.status(500).json({ error: eventError.message });
+    return res.status(500).json(formatError('billing_events_insert', eventError));
   }
 
   try {
@@ -164,8 +199,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             typeof session.subscription === 'string'
               ? session.subscription
               : session.subscription.id;
-          const sub = await stripe.subscriptions.retrieve(subscriptionId);
-          await upsertSubscription(supabase, sub, userId || undefined);
+          let sub: Stripe.Subscription;
+          try {
+            sub = await stripe.subscriptions.retrieve(subscriptionId);
+          } catch (err: unknown) {
+            return res.status(500).json(formatError('stripe_sub_retrieve', err));
+          }
+          try {
+            await upsertSubscription(supabase, sub, userId || undefined);
+          } catch (err: unknown) {
+            return res.status(500).json(formatError('subscriptions_upsert', err));
+          }
         }
         break;
       }
@@ -174,7 +218,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       case 'customer.subscription.updated':
       case 'customer.subscription.deleted': {
         const sub = event.data.object as Stripe.Subscription;
-        await upsertSubscription(supabase, sub);
+        try {
+          await upsertSubscription(supabase, sub);
+        } catch (err: unknown) {
+          return res.status(500).json(formatError('subscriptions_upsert', err));
+        }
         break;
       }
 
@@ -198,8 +246,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                 : invoice.subscription?.id);
 
         if (subId) {
-          const sub = await stripe.subscriptions.retrieve(subId);
-          await upsertSubscription(supabase, sub);
+          let sub: Stripe.Subscription;
+          try {
+            sub = await stripe.subscriptions.retrieve(subId);
+          } catch (err: unknown) {
+            return res.status(500).json(formatError('stripe_sub_retrieve', err));
+          }
+          try {
+            await upsertSubscription(supabase, sub);
+          } catch (err: unknown) {
+            return res.status(500).json(formatError('subscriptions_upsert', err));
+          }
         }
         break;
       }
@@ -211,7 +268,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(200).json({ received: true });
   } catch (err: unknown) {
     console.error('Stripe webhook handler error:', err);
-    const message = err instanceof Error ? err.message : 'Webhook handler failed';
-    return res.status(500).json({ error: message });
+    return res.status(500).json(formatError('handler_catch', err));
   }
 }
